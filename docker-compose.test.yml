@@ -1,0 +1,47 @@
+# Optional overlay. Default:
+#   docker compose --profile test run --rm test
+#
+# Explicit:
+#   docker compose -f docker-compose.yml -f docker-compose.test.yml run --rm test
+
+services:
+  gateway:
+    environment:
+      MOCK_LLM: "true"
+      MOCK_MCP: "true"
+  worker:
+    environment:
+      MOCK_LLM: "true"
+      MOCK_MCP: "true"
+  test:
+    build:
+      context: ./gateway
+      dockerfile: Dockerfile
+    command: ["pytest", "-q", "--tb=short"]
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      REDIS_URL: redis://redis:6379/0
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+      MINIO_BUCKET: ${MINIO_BUCKET:-documents}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY}
+      OPENROUTER_MODEL: ${OPENROUTER_MODEL:-openai/gpt-4o-mini}
+      OPENROUTER_EMBEDDING_MODEL: ${OPENROUTER_EMBEDDING_MODEL:-openai/text-embedding-3-small}
+      JWT_SECRET: ${JWT_SECRET}
+      GATEWAY_URL: http://gateway:8000
+      MOCK_LLM: "true"
+      MOCK_MCP: "true"
+    depends_on:
+      gateway:
+        condition: service_healthy
+      worker:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully

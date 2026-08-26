@@ -1,0 +1,104 @@
+from __future__ import annotations
+
+import json
+import re
+
+from app.core.llm import complete, use_mock_llm
+
+PLAN_SYSTEM = (
+    "You are the planner for an AI Agent OS. Reply with a JSON object only, no markdown: "
+    '{"text":"short plan","need_rag":false,"need_tool":false,"tool":null,'
+    '"tool_args":{},"mutating":false}. '
+    "Set need_rag true if the user asks about uploaded documents or PDF content. "
+    "Set need_tool true to use fs.list, fs.write, or github.get_file. "
+    "mutating is true only for fs.write or GitHub write/delete."
+)
+
+
+def mock_plan(user_message: str) -> dict:
+    msg = user_message.lower()
+    if ("write" in msg and "file" in msg) or "write_sandbox" in msg:
+        return {
+            "text": "Plan: write a file in the sandbox after policy checks.",
+            "need_rag": False,
+            "need_tool": True,
+            "tool": "fs.write",
+            "tool_args": {"path": "note.txt", "content": "hello from agent"},
+            "mutating": True,
+        }
+    if "github" in msg or "repo file" in msg:
+        return {
+            "text": "Plan: read a file from GitHub.",
+            "need_rag": False,
+            "need_tool": True,
+            "tool": "github.get_file",
+            "tool_args": {"path": "README.md"},
+            "mutating": False,
+        }
+    if "list file" in msg or "what files" in msg or "sandbox" in msg or "list the files" in msg:
+        return {
+            "text": "Plan: list sandbox files.",
+            "need_rag": False,
+            "need_tool": True,
+            "tool": "fs.list",
+            "tool_args": {},
+            "mutating": False,
+        }
+    if any(
+        token in msg
+        for token in (
+            "cerulean",
+            "cw-9481",
+            "widget serial",
+            "uploaded document",
+            "the pdf",
+            "the document",
+        )
+    ):
+        return {
+            "text": "Plan: retrieve from uploaded documents, then answer.",
+            "need_rag": True,
+            "need_tool": False,
+            "tool": None,
+            "tool_args": {},
+            "mutating": False,
+        }
+    return {
+        "text": "Plan: 1) Use loaded memory if present. 2) Answer the user directly. No tools needed.",
+        "need_rag": False,
+        "need_tool": False,
+        "tool": None,
+        "tool_args": {},
+        "mutating": False,
+    }
+
+
+def _parse_json(raw: str) -> dict | None:
+    raw = raw.strip()
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", raw, re.S)
+        if not match:
+            return None
+        try:
+            return json.loads(match.group(0))
+        except json.JSONDecodeError:
+            return None
+
+
+async def make_plan(user_message: str, context: str = "") -> dict:
+    if await use_mock_llm():
+        return mock_plan(user_message)
+    blob = user_message if not context else f"{context}\n\nUser message:\n{user_message}"
+    raw = await complete(system=PLAN_SYSTEM, user=blob)
+    parsed = _parse_json(raw) or {}
+    fallback = mock_plan(user_message)
+    return {
+        "text": str(parsed.get("text") or fallback["text"]),
+        "need_rag": bool(parsed.get("need_rag", fallback["need_rag"])),
+        "need_tool": bool(parsed.get("need_tool", fallback["need_tool"])),
+        "tool": parsed.get("tool") or fallback.get("tool"),
+        "tool_args": parsed.get("tool_args") if isinstance(parsed.get("tool_args"), dict) else fallback["tool_args"],
+        "mutating": bool(parsed.get("mutating", fallback["mutating"])),
+    }

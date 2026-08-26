@@ -1,0 +1,456 @@
+import json
+import os
+import time
+from pathlib import Path
+from uuid import uuid4
+
+import httpx
+import pytest
+import redis
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine
+
+from app.core.llm import MOCK_FLAG_KEY, MOCK_PROMPTS_KEY
+from app.core.mcp import MOCK_MCP_KEY
+from app.graph.builder import invoke_graph
+from tests.fixtures.pdfutil import CERULEAN_FACT, make_text_pdf
+
+GATEWAY_URL = os.environ.get("GATEWAY_URL", "http://gateway:8000")
+DATABASE_URL = os.environ["DATABASE_URL"]
+REDIS_URL = os.environ["REDIS_URL"]
+
+REQUIRED_TABLES = {
+    "tenants",
+    "users",
+    "sessions",
+    "messages",
+    "agent_definitions",
+    "agent_runs",
+    "audit_events",
+    "memories",
+    "documents",
+    "embeddings",
+    "tool_logs",
+}
+
+
+@pytest.fixture
+def client() -> httpx.Client:
+    with httpx.Client(base_url=GATEWAY_URL, timeout=90.0) as session:
+        yield session
+
+
+@pytest.fixture
+def cache() -> redis.Redis:
+    r = redis.Redis.from_url(REDIS_URL, decode_responses=True)
+    r.set(MOCK_FLAG_KEY, "1")
+    r.set(MOCK_MCP_KEY, "1")
+    r.delete(MOCK_PROMPTS_KEY)
+    yield r
+
+
+def _auth_headers(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _register(client: httpx.Client) -> str:
+    email = f"user-{uuid4().hex[:10]}@example.com"
+    res = client.post(
+        "/api/v1/auth/register",
+        json={"email": email, "password": "correct-horse", "tenant_name": "Acme"},
+    )
+    assert res.status_code == 200, res.text
+    return res.json()["access_token"]
+
+
+def _collect_sse(
+    client: httpx.Client,
+    token: str,
+    run_id: str,
+    stop: set[str] | None = None,
+) -> list[tuple[str, dict]]:
+    events: list[tuple[str, dict]] = []
+    event_type = None
+    data_lines: list[str] = []
+    stop = stop or {"run.completed", "run.failed", "tool.pending", "run.awaiting_approval"}
+    with client.stream(
+        "GET",
+        f"/api/v1/runs/{run_id}/events",
+        headers=_auth_headers(token),
+        timeout=60.0,
+    ) as resp:
+        assert resp.status_code == 200, resp.read()
+        for line in resp.iter_lines():
+            if line.startswith("event:"):
+                event_type = line.split(":", 1)[1].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line.split(":", 1)[1].strip())
+            elif line == "":
+                if event_type:
+                    payload = json.loads("".join(data_lines) or "{}")
+                    events.append((event_type, payload))
+                    if event_type in stop:
+                        break
+                event_type = None
+                data_lines = []
+    return events
+
+
+def _wait_run(client: httpx.Client, token: str, run_id: str, timeout: float = 45.0) -> dict:
+    deadline = time.time() + timeout
+    body = {}
+    while time.time() < deadline:
+        res = client.get(f"/api/v1/runs/{run_id}", headers=_auth_headers(token))
+        assert res.status_code == 200, res.text
+        body = res.json()
+        if body["status"] in {"succeeded", "failed", "cancelled"}:
+            return body
+        time.sleep(0.4)
+    raise AssertionError(f"run did not finish: {body}")
+
+
+def _wait_status(client: httpx.Client, token: str, run_id: str, wanted: str, timeout: float = 45.0) -> dict:
+    deadline = time.time() + timeout
+    body = {}
+    while time.time() < deadline:
+        res = client.get(f"/api/v1/runs/{run_id}", headers=_auth_headers(token))
+        assert res.status_code == 200, res.text
+        body = res.json()
+        if body["status"] == wanted:
+            return body
+        if body["status"] in {"succeeded", "failed", "cancelled"} and body["status"] != wanted:
+            raise AssertionError(f"run ended as {body['status']}: {body}")
+        time.sleep(0.4)
+    raise AssertionError(f"run did not reach {wanted}: {body}")
+
+
+def _wait_doc_ready(client: httpx.Client, token: str, doc_id: str, timeout: float = 60.0) -> dict:
+    deadline = time.time() + timeout
+    match = {}
+    while time.time() < deadline:
+        res = client.get("/api/v1/documents", headers=_auth_headers(token))
+        assert res.status_code == 200, res.text
+        match = next((d for d in res.json() if d["id"] == doc_id), {})
+        if match.get("status") == "ready":
+            return match
+        if match.get("status") == "failed":
+            raise AssertionError(f"ingest failed: {match}")
+        time.sleep(0.5)
+    raise AssertionError(f"document not ready: {match}")
+
+
+def _cerulean_pdf() -> bytes:
+    fixture = Path(__file__).parent / "fixtures" / "cerulean.pdf"
+    if fixture.exists():
+        return fixture.read_bytes()
+    return make_text_pdf(CERULEAN_FACT)
+
+
+def test_health(client: httpx.Client) -> None:
+    res = client.get("/health")
+    assert res.status_code == 200
+    assert res.json()["status"] == "ok"
+    assert res.headers.get("x-request-id")
+
+
+def test_ready(client: httpx.Client) -> None:
+    res = client.get("/ready")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["status"] == "ok"
+    assert body["checks"]["postgres"] is True
+    assert body["checks"]["redis"] is True
+
+
+@pytest.mark.asyncio
+async def test_schema_migrated() -> None:
+    engine = create_async_engine(DATABASE_URL)
+    async with engine.connect() as conn:
+        result = await conn.execute(text("SELECT tablename FROM pg_tables WHERE schemaname = 'public'"))
+        tables = {row[0] for row in result}
+    await engine.dispose()
+    missing = REQUIRED_TABLES - tables
+    assert not missing, f"missing tables: {missing}"
+
+
+def test_register_login_me(client: httpx.Client) -> None:
+    email = f"user-{uuid4().hex[:10]}@example.com"
+    password = "correct-horse"
+    register = client.post(
+        "/api/v1/auth/register",
+        json={"email": email, "password": password, "tenant_name": "Acme"},
+    )
+    assert register.status_code == 200, register.text
+    tokens = register.json()
+    me = client.get("/api/v1/me", headers=_auth_headers(tokens["access_token"]))
+    assert me.status_code == 200
+    assert me.json()["email"] == email
+    login = client.post("/api/v1/auth/login", json={"email": email, "password": password})
+    assert login.status_code == 200
+    refreshed = client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": login.json()["refresh_token"]},
+    )
+    assert refreshed.status_code == 200
+    me2 = client.get("/api/v1/me", headers=_auth_headers(refreshed.json()["access_token"]))
+    assert me2.status_code == 200
+
+
+def test_bad_token_unauthorized(client: httpx.Client) -> None:
+    assert client.get("/api/v1/me", headers=_auth_headers("not-a-token")).status_code == 401
+    assert client.post("/api/v1/chat", json={"content": "hi"}, headers=_auth_headers("not-a-token")).status_code == 401
+    fake = uuid4()
+    assert client.get(f"/api/v1/runs/{fake}/events", headers=_auth_headers("not-a-token")).status_code == 401
+
+
+def test_duplicate_register(client: httpx.Client) -> None:
+    email = f"dup-{uuid4().hex[:10]}@example.com"
+    payload = {"email": email, "password": "correct-horse"}
+    assert client.post("/api/v1/auth/register", json=payload).status_code == 200
+    assert client.post("/api/v1/auth/register", json=payload).status_code == 409
+
+
+def test_chat_streams_plan_and_answer(client: httpx.Client, cache: redis.Redis) -> None:
+    token = _register(client)
+    chat = client.post("/api/v1/chat", json={"content": "Hello there"}, headers=_auth_headers(token))
+    assert chat.status_code == 200, chat.text
+    run_id = chat.json()["run_id"]
+    events = _collect_sse(client, token, run_id)
+    names = [name for name, _payload in events]
+    assert "node.plan" in names
+    assert "token.delta" in names or "node.generate" in names
+    assert "run.completed" in names
+    assert "rag.retrieved" not in names
+    run = _wait_run(client, token, run_id)
+    assert run["status"] == "succeeded"
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_resume(client: httpx.Client, cache: redis.Redis) -> None:
+    token = _register(client)
+    me = client.get("/api/v1/me", headers=_auth_headers(token)).json()
+    chat = client.post("/api/v1/chat", json={"content": "First turn"}, headers=_auth_headers(token))
+    run_id = chat.json()["run_id"]
+    _wait_run(client, token, run_id)
+    engine = create_async_engine(DATABASE_URL)
+    async with engine.connect() as conn:
+        count = await conn.execute(
+            text("SELECT count(*) FROM checkpoints WHERE thread_id = :tid"),
+            {"tid": run_id},
+        )
+        n = count.scalar_one()
+    await engine.dispose()
+    assert n >= 1
+    follow, _interrupted = await invoke_graph(
+        {
+            "run_id": str(uuid4()),
+            "user_id": me["id"],
+            "tenant_id": me["tenant_id"],
+            "conversation_id": chat.json()["conversation_id"],
+            "user_message": "Second turn on the same thread",
+        },
+        thread_id=run_id,
+    )
+    assert follow.get("answer")
+
+
+def test_memory_preference_and_redis_flush(client: httpx.Client, cache: redis.Redis) -> None:
+    token = _register(client)
+    headers = _auth_headers(token)
+    first = client.post(
+        "/api/v1/chat",
+        json={"content": "Please call me Alex and prefer brief answers"},
+        headers=headers,
+    )
+    assert first.status_code == 200, first.text
+    conv = first.json()["conversation_id"]
+    _wait_run(client, token, first.json()["run_id"])
+    memories = client.get("/api/v1/memory", headers=headers)
+    assert memories.status_code == 200
+    contents = " ".join(item["content"] for item in memories.json())
+    assert "call me Alex" in contents
+    assert "prefer brief answers" in contents
+
+    cache.flushdb()
+    cache.set(MOCK_FLAG_KEY, "1")
+    cache.set(MOCK_MCP_KEY, "1")
+
+    after_flush = client.get("/api/v1/memory", headers=headers)
+    assert after_flush.status_code == 200
+    contents2 = " ".join(item["content"] for item in after_flush.json())
+    assert "call me Alex" in contents2
+
+    cache.delete(MOCK_PROMPTS_KEY)
+    second = client.post(
+        "/api/v1/chat",
+        json={"content": "What should you call me?", "conversation_id": conv},
+        headers=headers,
+    )
+    _wait_run(client, token, second.json()["run_id"])
+    prompts = cache.lrange(MOCK_PROMPTS_KEY, 0, -1)
+    blob = " ".join(prompts).lower()
+    assert "alex" in blob
+
+
+def test_upload_pdf_ready_and_rag_on_topic(client: httpx.Client, cache: redis.Redis) -> None:
+    token = _register(client)
+    headers = _auth_headers(token)
+    upload = client.post(
+        "/api/v1/documents/upload",
+        headers=headers,
+        files={"file": ("cerulean.pdf", _cerulean_pdf(), "application/pdf")},
+    )
+    assert upload.status_code == 200, upload.text
+    doc = upload.json()
+    assert doc["status"] == "pending"
+    ready = _wait_doc_ready(client, token, doc["id"])
+    assert ready["status"] == "ready"
+
+    chat = client.post(
+        "/api/v1/chat",
+        json={"content": "What is the cerulean widget serial?"},
+        headers=headers,
+    )
+    assert chat.status_code == 200, chat.text
+    events = _collect_sse(client, token, chat.json()["run_id"])
+    names = [name for name, _payload in events]
+    assert "rag.retrieved" in names
+    retrieved = next(payload for name, payload in events if name == "rag.retrieved")
+    assert retrieved.get("count", 0) >= 1
+    answer = "".join(payload.get("text") or "" for name, payload in events if name in {"token.delta", "node.generate"})
+    completed = next((payload for name, payload in events if name == "run.completed"), {})
+    blob = answer + " " + (completed.get("answer") or "")
+    assert "CW-9481" in blob
+
+
+def test_planner_skips_rag_off_topic(client: httpx.Client, cache: redis.Redis) -> None:
+    token = _register(client)
+    headers = _auth_headers(token)
+    upload = client.post(
+        "/api/v1/documents/upload",
+        headers=headers,
+        files={"file": ("cerulean.pdf", _cerulean_pdf(), "application/pdf")},
+    )
+    assert upload.status_code == 200, upload.text
+    _wait_doc_ready(client, token, upload.json()["id"])
+    chat = client.post("/api/v1/chat", json={"content": "Hello there"}, headers=headers)
+    events = _collect_sse(client, token, chat.json()["run_id"])
+    names = [name for name, _payload in events]
+    assert "run.completed" in names
+    assert "rag.retrieved" not in names
+
+
+def test_default_tools_and_fs_list(client: httpx.Client, cache: redis.Redis) -> None:
+    token = _register(client)
+    headers = _auth_headers(token)
+    tools = client.get("/api/v1/tools", headers=headers)
+    assert tools.status_code == 200, tools.text
+    assert "fs.list" in tools.json()["tools"]
+    assert "github.get_file" in tools.json()["tools"]
+    chat = client.post(
+        "/api/v1/chat",
+        json={"content": "List the files in the sandbox"},
+        headers=headers,
+    )
+    events = _collect_sse(client, token, chat.json()["run_id"])
+    names = [name for name, _payload in events]
+    assert "tool.result" in names
+    result = next(payload for name, payload in events if name == "tool.result")
+    blob = json.dumps(result) + "".join(
+        payload.get("text") or "" for name, payload in events if name in {"token.delta", "node.generate"}
+    )
+    assert "notes.txt" in blob
+    assert "run.completed" in names
+
+
+def test_github_read_mock(client: httpx.Client, cache: redis.Redis) -> None:
+    token = _register(client)
+    chat = client.post(
+        "/api/v1/chat",
+        json={"content": "Read a github repo file README.md"},
+        headers=_auth_headers(token),
+    )
+    events = _collect_sse(client, token, chat.json()["run_id"])
+    names = [name for name, _payload in events]
+    assert "tool.result" in names
+    result = next(payload for name, payload in events if name == "tool.result")
+    blob = json.dumps(result).lower()
+    assert "canned github" in blob or "mock_github" in blob
+    assert "run.completed" in names
+
+
+@pytest.mark.asyncio
+async def test_non_allowlisted_tool_denied(client: httpx.Client, cache: redis.Redis) -> None:
+    token = _register(client)
+    headers = _auth_headers(token)
+    updated = client.put("/api/v1/tools", headers=headers, json={"tools": ["fs.list"]})
+    assert updated.status_code == 200, updated.text
+    chat = client.post(
+        "/api/v1/chat",
+        json={"content": "Read a github repo file"},
+        headers=headers,
+    )
+    run_id = chat.json()["run_id"]
+    events = _collect_sse(client, token, run_id)
+    names = [name for name, _payload in events]
+    assert "tool.denied" in names
+    assert "run.completed" in names
+    engine = create_async_engine(DATABASE_URL)
+    async with engine.connect() as conn:
+        rows = (
+            await conn.execute(
+                text(
+                    "SELECT phase, outcome FROM tool_logs WHERE run_id = :id ORDER BY created_at"
+                ),
+                {"id": run_id},
+            )
+        ).all()
+    await engine.dispose()
+    assert any(phase == "after" and outcome == "denied" for phase, outcome in rows)
+    assert not any(phase == "after" and outcome == "ok" for phase, outcome in rows)
+
+
+@pytest.mark.asyncio
+async def test_mutating_tool_deny_never_executes(client: httpx.Client, cache: redis.Redis) -> None:
+    token = _register(client)
+    headers = _auth_headers(token)
+    updated = client.put(
+        "/api/v1/tools",
+        headers=headers,
+        json={"tools": ["fs.list", "github.get_file", "fs.write"]},
+    )
+    assert updated.status_code == 200, updated.text
+    chat = client.post(
+        "/api/v1/chat",
+        json={"content": "Write a file in the sandbox"},
+        headers=headers,
+    )
+    run_id = chat.json()["run_id"]
+    _collect_sse(client, token, run_id)
+    _wait_status(client, token, run_id, "awaiting_approval")
+    deny = client.post(
+        f"/api/v1/runs/{run_id}/approvals",
+        headers=headers,
+        json={"approve": False},
+    )
+    assert deny.status_code == 200, deny.text
+    events = _collect_sse(client, token, run_id, stop={"run.completed", "run.failed"})
+    names = [name for name, _payload in events]
+    assert "tool.denied" in names or "run.completed" in names
+    run = _wait_run(client, token, run_id)
+    assert run["status"] == "succeeded"
+    engine = create_async_engine(DATABASE_URL)
+    async with engine.connect() as conn:
+        rows = (
+            await conn.execute(
+                text(
+                    "SELECT phase, outcome, result FROM tool_logs WHERE run_id = :id ORDER BY created_at"
+                ),
+                {"id": run_id},
+            )
+        ).all()
+    await engine.dispose()
+    assert any(phase == "before" for phase, _outcome, _result in rows)
+    assert any(phase == "after" and outcome == "denied" for phase, outcome, _result in rows)
+    assert not any(phase == "after" and outcome == "ok" for phase, outcome, _result in rows)
+    assert not any((result or "").startswith("wrote ") for _phase, _outcome, result in rows)

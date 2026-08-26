@@ -1,0 +1,362 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>AI Agent OS</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #12141a;
+        --panel: #1b1f28;
+        --line: #2c3340;
+        --text: #e8ecf1;
+        --muted: #9aa3b2;
+        --ok: #3dbe7a;
+        --bad: #e05d5d;
+        --wait: #c9a227;
+        --accent: #8ab4ff;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        font-family: "Segoe UI", system-ui, sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        padding: 20px;
+      }
+      .wrap { width: min(880px, 100%); margin: 0 auto; display: grid; gap: 16px; }
+      h1 { margin: 0 0 6px; font-size: 1.3rem; font-weight: 600; }
+      p { color: var(--muted); line-height: 1.45; }
+      .panel {
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 12px;
+        padding: 18px 20px;
+      }
+      .row {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        padding: 8px 0;
+        border-top: 1px solid var(--line);
+        font-family: ui-monospace, Consolas, monospace;
+        font-size: 0.85rem;
+      }
+      .dot {
+        width: 8px; height: 8px; border-radius: 50%;
+        background: var(--wait); display: inline-block; margin-right: 8px;
+      }
+      .dot.ok { background: var(--ok); }
+      .dot.bad { background: var(--bad); }
+      label { display: block; font-size: 0.8rem; color: var(--muted); margin: 8px 0 4px; }
+      input, textarea {
+        width: 100%;
+        background: #12141a;
+        color: var(--text);
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        padding: 8px 10px;
+        font: inherit;
+      }
+      textarea { min-height: 70px; resize: vertical; }
+      button {
+        margin-top: 10px;
+        background: #2a3d63;
+        color: var(--text);
+        border: 1px solid #3d5685;
+        border-radius: 8px;
+        padding: 8px 14px;
+        cursor: pointer;
+      }
+      button.secondary { background: transparent; }
+      .auth-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+      @media (max-width: 700px) { .auth-grid { grid-template-columns: 1fr; } }
+      #log {
+        min-height: 220px;
+        max-height: 420px;
+        overflow: auto;
+        font-family: ui-monospace, Consolas, monospace;
+        font-size: 0.85rem;
+        white-space: pre-wrap;
+        background: #12141a;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        padding: 10px;
+      }
+      .hidden { display: none; }
+      .status { font-size: 0.85rem; color: var(--muted); }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <section class="panel">
+        <h1>AI Agent OS</h1>
+        <p>v0.6 runtime. Register or log in, then stream a plan + answer. Upload a PDF for RAG. Tokens stay in this browser only.</p>
+        <div class="row">
+          <span><span id="health-dot" class="dot"></span>/health</span>
+          <span id="health">checking…</span>
+        </div>
+        <div class="row">
+          <span><span id="ready-dot" class="dot"></span>/ready</span>
+          <span id="ready">checking…</span>
+        </div>
+      </section>
+
+      <section id="auth-panel" class="panel">
+        <div class="auth-grid">
+          <form id="register-form">
+            <strong>Register</strong>
+            <label>Email</label>
+            <input name="email" type="email" required />
+            <label>Password (min 8)</label>
+            <input name="password" type="password" minlength="8" required />
+            <button type="submit">Create account</button>
+          </form>
+          <form id="login-form">
+            <strong>Log in</strong>
+            <label>Email</label>
+            <input name="email" type="email" required />
+            <label>Password</label>
+            <input name="password" type="password" minlength="8" required />
+            <button type="submit">Log in</button>
+          </form>
+        </div>
+        <p id="auth-error" class="status"></p>
+      </section>
+
+      <section id="chat-panel" class="panel hidden">
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <strong id="who"></strong>
+          <button class="secondary" id="logout" type="button">Log out</button>
+        </div>
+        <div id="log"></div>
+        <div id="hitl" class="hidden">
+          <p class="status" id="hitl-msg">A tool is waiting for your approval.</p>
+          <button id="approve" type="button">Approve</button>
+          <button id="deny" class="secondary" type="button">Deny</button>
+        </div>
+        <form id="upload-form">
+          <label>Upload document (PDF)</label>
+          <input name="file" type="file" accept=".pdf,.txt,application/pdf,text/plain" required />
+          <button type="submit">Upload</button>
+        </form>
+        <p id="upload-status" class="status"></p>
+        <form id="chat-form">
+          <label>Message</label>
+          <textarea name="content" required placeholder="Ask something, or say “call me Alex and prefer brief answers”"></textarea>
+          <button type="submit">Send</button>
+        </form>
+        <p id="chat-status" class="status"></p>
+      </section>
+    </div>
+    <script>
+      const logEl = document.getElementById("log");
+      let conversationId = localStorage.getItem("conversation_id") || null;
+      let pendingRunId = null;
+
+      async function probe(path, statusId, dotId) {
+        const el = document.getElementById(statusId);
+        const dot = document.getElementById(dotId);
+        try {
+          const res = await fetch(path);
+          const body = await res.json();
+          el.textContent = res.ok ? (body.status || "ok") : "fail";
+          dot.classList.add(res.ok ? "ok" : "bad");
+        } catch (err) {
+          el.textContent = "unreachable";
+          dot.classList.add("bad");
+        }
+      }
+      probe("/health", "health", "health-dot");
+      probe("/ready", "ready", "ready-dot");
+
+      function token() { return localStorage.getItem("access_token"); }
+      function authHeaders() {
+        return { "Content-Type": "application/json", Authorization: "Bearer " + token() };
+      }
+      function showChat(email) {
+        document.getElementById("auth-panel").classList.add("hidden");
+        document.getElementById("chat-panel").classList.remove("hidden");
+        document.getElementById("who").textContent = email || "Signed in";
+      }
+      function showAuth() {
+        document.getElementById("auth-panel").classList.remove("hidden");
+        document.getElementById("chat-panel").classList.add("hidden");
+      }
+      function appendLog(line) {
+        logEl.textContent += line + "\n";
+        logEl.scrollTop = logEl.scrollHeight;
+      }
+
+      async function saveSession(body, email) {
+        localStorage.setItem("access_token", body.access_token);
+        localStorage.setItem("refresh_token", body.refresh_token);
+        if (email) localStorage.setItem("email", email);
+        showChat(email || localStorage.getItem("email"));
+      }
+
+      async function authSubmit(url, form) {
+        const data = Object.fromEntries(new FormData(form).entries());
+        const res = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(data),
+        });
+        const body = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          document.getElementById("auth-error").textContent = body.detail || "Auth failed";
+          return;
+        }
+        document.getElementById("auth-error").textContent = "";
+        await saveSession(body, data.email);
+      }
+
+      document.getElementById("register-form").addEventListener("submit", (e) => {
+        e.preventDefault();
+        authSubmit("/api/v1/auth/register", e.target);
+      });
+      document.getElementById("login-form").addEventListener("submit", (e) => {
+        e.preventDefault();
+        authSubmit("/api/v1/auth/login", e.target);
+      });
+      document.getElementById("logout").addEventListener("click", () => {
+        localStorage.clear();
+        conversationId = null;
+        logEl.textContent = "";
+        showAuth();
+      });
+
+      async function readSSE(runId, opts) {
+        const ignorePending = opts && opts.ignorePending;
+        const res = await fetch("/api/v1/runs/" + runId + "/events", { headers: authHeaders() });
+        if (!res.ok || !res.body) throw new Error("SSE failed");
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        let answer = "";
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const parts = buffer.split("\n\n");
+          buffer = parts.pop() || "";
+          for (const block of parts) {
+            let event = "message";
+            let data = "{}";
+            for (const line of block.split("\n")) {
+              if (line.startsWith("event:")) event = line.slice(6).trim();
+              if (line.startsWith("data:")) data = line.slice(5).trim();
+            }
+            let payload = {};
+            try { payload = JSON.parse(data || "{}"); } catch (err) {}
+            if (event === "node.plan") appendLog("plan: " + (payload.text || ""));
+            if (event === "rag.retrieved") appendLog("rag: " + JSON.stringify(payload));
+            if (event === "tool.result") appendLog("tool: " + (payload.result || payload.error || ""));
+            if (event === "tool.denied") appendLog("tool denied: " + (payload.tool || ""));
+            if (event === "token.delta") {
+              answer += payload.text || "";
+              appendLog(payload.text || "");
+            }
+            if (event === "tool.pending") {
+              if (ignorePending) continue;
+              pendingRunId = runId;
+              document.getElementById("hitl-msg").textContent =
+                "Approve tool " + (payload.tool || "") + "?";
+              document.getElementById("hitl").classList.remove("hidden");
+              document.getElementById("chat-status").textContent = "awaiting approval";
+              return;
+            }
+            if (event === "run.awaiting_approval") {
+              if (ignorePending) continue;
+              pendingRunId = runId;
+              document.getElementById("hitl").classList.remove("hidden");
+              document.getElementById("chat-status").textContent = "awaiting approval";
+              return;
+            }
+            if (event === "run.completed") {
+              document.getElementById("hitl").classList.add("hidden");
+              pendingRunId = null;
+              document.getElementById("chat-status").textContent = "done";
+              return;
+            }
+            if (event === "run.failed") {
+              document.getElementById("chat-status").textContent = "failed: " + (payload.error || "");
+              return;
+            }
+          }
+        }
+      }
+
+      document.getElementById("chat-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const content = new FormData(e.target).get("content");
+        document.getElementById("chat-status").textContent = "running…";
+        appendLog("you: " + content);
+        const res = await fetch("/api/v1/chat", {
+          method: "POST",
+          headers: authHeaders(),
+          body: JSON.stringify({ content, conversation_id: conversationId }),
+        });
+        const body = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          document.getElementById("chat-status").textContent = body.detail || "chat failed";
+          return;
+        }
+        conversationId = body.conversation_id;
+        localStorage.setItem("conversation_id", conversationId);
+        e.target.reset();
+        await readSSE(body.run_id);
+      });
+
+      document.getElementById("upload-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const file = new FormData(e.target).get("file");
+        const data = new FormData();
+        data.append("file", file);
+        document.getElementById("upload-status").textContent = "uploading…";
+        const res = await fetch("/api/v1/documents/upload", {
+          method: "POST",
+          headers: { Authorization: "Bearer " + token() },
+          body: data,
+        });
+        const body = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          document.getElementById("upload-status").textContent = body.detail || "upload failed";
+          return;
+        }
+        document.getElementById("upload-status").textContent =
+          (body.filename || "file") + " → " + (body.status || "pending");
+      });
+
+      async function sendApproval(approve) {
+        if (!pendingRunId) return;
+        document.getElementById("hitl").classList.add("hidden");
+        document.getElementById("chat-status").textContent = approve ? "approved…" : "denied…";
+        const res = await fetch("/api/v1/runs/" + pendingRunId + "/approvals", {
+          method: "POST",
+          headers: authHeaders(),
+          body: JSON.stringify({ approve }),
+        });
+        const body = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          document.getElementById("chat-status").textContent = body.detail || "approval failed";
+          document.getElementById("hitl").classList.remove("hidden");
+          return;
+        }
+        const runId = pendingRunId;
+        await readSSE(runId, { ignorePending: true });
+      }
+      document.getElementById("approve").addEventListener("click", () => sendApproval(true));
+      document.getElementById("deny").addEventListener("click", () => sendApproval(false));
+
+      if (token()) {
+        fetch("/api/v1/me", { headers: authHeaders() })
+          .then((r) => (r.ok ? r.json() : Promise.reject()))
+          .then((me) => showChat(me.email))
+          .catch(() => showAuth());
+      }
+    </script>
+  </body>
+</html>
