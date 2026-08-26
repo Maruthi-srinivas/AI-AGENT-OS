@@ -24,7 +24,11 @@ class Settings(BaseSettings):
     mock_llm: bool = False
     mock_mcp: bool = False
     graph_timeout_seconds: int = 120
-    graph_recursion_limit: int = 8
+    graph_recursion_limit: int = 40
+    max_critic_revisions: int = 3
+    max_tokens_per_run: int = 16000
+    max_tokens_per_day: int = 200000
+    max_supervisor_hops: int = 6
     memory_token_budget: int = 4000
     memory_turns_ttl_seconds: int = 60 * 60 * 24
     memory_max_turns: int = 20

@@ -72,7 +72,10 @@ async def register(body: RegisterRequest, db: AsyncSession = Depends(get_db)) ->
             tenant_id=tenant.id,
             user_id=user.id,
             name="default",
-            config={"tools": ["fs.list", "github.get_file"]},
+            config={
+                "tools": ["fs.list", "github.get_file"],
+                "nodes": {"memory": True, "rag": True, "tools": True, "critic": True},
+            },
         )
     )
     db.add(

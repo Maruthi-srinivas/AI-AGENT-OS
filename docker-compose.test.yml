@@ -30,6 +30,7 @@ services:
       OPENROUTER_EMBEDDING_MODEL: ${OPENROUTER_EMBEDDING_MODEL:-openai/text-embedding-3-small}
       JWT_SECRET: ${JWT_SECRET}
       GATEWAY_URL: http://gateway:8000
+      GRAFANA_URL: http://grafana:3000
       MOCK_LLM: "true"
       MOCK_MCP: "true"
     depends_on:
@@ -45,3 +46,5 @@ services:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
+      grafana:
+        condition: service_started

@@ -84,6 +84,12 @@ def extract_preferences(text: str) -> list[str]:
 async def list_memories(db: AsyncSession, user_id: UUID) -> list[Memory]:
     cached = await redis.get(cache_key(str(user_id)))
     if cached:
+        try:
+            from app.core.metrics import REDIS_MEMORY
+
+            REDIS_MEMORY.labels(result="hit").inc()
+        except Exception:
+            pass
         rows = json.loads(cached)
         memories = []
         for row in rows:
@@ -96,6 +102,12 @@ async def list_memories(db: AsyncSession, user_id: UUID) -> list[Memory]:
             )
             memories.append(mem)
         return memories
+    try:
+        from app.core.metrics import REDIS_MEMORY
+
+        REDIS_MEMORY.labels(result="miss").inc()
+    except Exception:
+        pass
     result = await db.execute(
         select(Memory).where(Memory.user_id == user_id).order_by(Memory.updated_at.desc())
     )

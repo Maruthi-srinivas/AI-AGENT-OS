@@ -18,3 +18,13 @@ class AgentState(TypedDict, total=False):
     rag_context: str
     tool_result: str
     answer: str
+    revision: int
+    supervisor_hops: int
+    used_rag: bool
+    used_tool: bool
+    tokens_used: int
+    critic_notes: str
+    critic_verdict: str
+    limit_reason: str
+    started_at: str
+    nodes_enabled: dict[str, bool]

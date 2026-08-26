@@ -340,4 +340,4 @@ AGENT/
 3. Add a git tag `v0.1`, `v0.2`, … when Done when is true.
 4. Do not mix v0.5 RAG work into v0.3.
 
-Current target: **v0.7 — Multi-agent** (after v0.1–v0.6 are done).
+Current target: **v0.9 — Console** (after v0.1–v0.8 are done).

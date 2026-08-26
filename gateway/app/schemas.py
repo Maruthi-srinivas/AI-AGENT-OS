@@ -66,3 +66,9 @@ class ApprovalRequest(BaseModel):
 
 class ToolsUpdate(BaseModel):
     tools: list[str]
+
+
+class AgentConfigUpdate(BaseModel):
+    nodes: dict[str, bool] | None = None
+    tools: list[str] | None = None
+    limits: dict | None = None

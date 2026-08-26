@@ -1,16 +1,18 @@
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from sqlalchemy import text
 
 from app.api.v1.router import router as v1_router
 from app.core.checkpointer import close_checkpointer
 from app.core.db import engine
-from app.core.minio_client import ensure_bucket
 from app.core.logging import configure_logging
+from app.core.metrics import render_metrics
+from app.core.minio_client import ensure_bucket
 from app.core.queue import close_arq_pool
 from app.core.redis import redis
+from app.core.telemetry import instrument_fastapi
 from app.middleware import RequestIdMiddleware
 
 
@@ -30,12 +32,19 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="AI Agent OS Gateway",
-    version="0.6.0",
+    version="0.8.0",
     lifespan=lifespan,
     redirect_slashes=False,
 )
 app.add_middleware(RequestIdMiddleware)
 app.include_router(v1_router, prefix="/api/v1")
+instrument_fastapi(app)
+
+
+@app.get("/metrics")
+async def metrics() -> Response:
+    body, content_type = render_metrics()
+    return Response(content=body, media_type=content_type)
 
 
 @app.get("/health")

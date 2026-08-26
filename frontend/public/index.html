@@ -93,7 +93,7 @@
     <div class="wrap">
       <section class="panel">
         <h1>AI Agent OS</h1>
-        <p>v0.6 runtime. Register or log in, then stream a plan + answer. Upload a PDF for RAG. Tokens stay in this browser only.</p>
+        <p>v0.7 runtime. Register or log in, then stream a plan + answer. Upload a PDF for RAG. Tokens stay in this browser only.</p>
         <div class="row">
           <span><span id="health-dot" class="dot"></span>/health</span>
           <span id="health">checking…</span>
@@ -252,6 +252,11 @@
             let payload = {};
             try { payload = JSON.parse(data || "{}"); } catch (err) {}
             if (event === "node.plan") appendLog("plan: " + (payload.text || ""));
+            if (event === "node.critic") {
+              appendLog("critic: " + (payload.accept ? "accept" : "reject") +
+                " r" + (payload.revision ?? "") + " " + (payload.notes || ""));
+            }
+            if (event === "limit.exceeded") appendLog("limit: " + (payload.reason || ""));
             if (event === "rag.retrieved") appendLog("rag: " + JSON.stringify(payload));
             if (event === "tool.result") appendLog("tool: " + (payload.result || payload.error || ""));
             if (event === "tool.denied") appendLog("tool denied: " + (payload.tool || ""));
@@ -282,7 +287,8 @@
               return;
             }
             if (event === "run.failed") {
-              document.getElementById("chat-status").textContent = "failed: " + (payload.error || "");
+              document.getElementById("chat-status").textContent =
+                "failed: " + (payload.reason || payload.error || "");
               return;
             }
           }

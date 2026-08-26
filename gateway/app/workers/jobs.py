@@ -15,6 +15,7 @@ from app.core.embeddings import chunk_text, embed_texts
 from app.core.events import emit_event
 from app.core.minio_client import get_bytes
 from app.graph.builder import invoke_graph, resume_graph
+from app.core.telemetry import node_span
 from app.models import AgentRun, Document, Message, User
 
 logger = logging.getLogger("gateway.worker")
@@ -31,13 +32,29 @@ async def _finish_run(run_id: str, result_state: dict, interrupted: bool) -> Non
                 run.updated_at = datetime.now(timezone.utc)
                 await db.commit()
         return
-    answer = result_state.get("answer") or ""
+    reason = result_state.get("limit_reason")
     async with SessionLocal() as db:
         run_result = await db.execute(select(AgentRun).where(AgentRun.id == run_uuid))
         run = run_result.scalar_one()
+        if run.status == "failed":
+            return
+        if reason:
+            run.status = "failed"
+            run.error = str(reason)[:2000]
+            run.updated_at = datetime.now(timezone.utc)
+            await db.commit()
+            await emit_event(run_id, "run.failed", {"error": reason, "reason": reason})
+            try:
+                from app.core.metrics import RUNS
+
+                RUNS.labels(status="failed").inc()
+            except Exception:
+                pass
+            return
         run.status = "succeeded"
         run.error = None
         run.updated_at = datetime.now(timezone.utc)
+        answer = result_state.get("answer") or ""
         db.add(
             Message(
                 user_id=run.user_id,
@@ -48,6 +65,12 @@ async def _finish_run(run_id: str, result_state: dict, interrupted: bool) -> Non
         )
         await db.commit()
     await emit_event(run_id, "run.completed", {"answer": answer})
+    try:
+        from app.core.metrics import RUNS
+
+        RUNS.labels(status="succeeded").inc()
+    except Exception:
+        pass
 
 
 async def run_agent_job(ctx: dict, run_id: str) -> None:
@@ -75,20 +98,40 @@ async def run_agent_job(ctx: dict, run_id: str) -> None:
 
     await emit_event(run_id, "run.started", {"run_id": run_id})
     try:
-        result_state, interrupted = await asyncio.wait_for(
-            invoke_graph(
-                {
-                    "run_id": run_id,
-                    "user_id": user_id,
-                    "tenant_id": tenant_id,
-                    "conversation_id": conversation_id,
-                    "user_message": user_message,
-                },
-                thread_id=thread_id,
-            ),
-            timeout=settings.graph_timeout_seconds,
-        )
+        with node_span("run"):
+            result_state, interrupted = await asyncio.wait_for(
+                invoke_graph(
+                    {
+                        "run_id": run_id,
+                        "user_id": user_id,
+                        "tenant_id": tenant_id,
+                        "conversation_id": conversation_id,
+                        "user_message": user_message,
+                        "revision": 0,
+                        "supervisor_hops": 0,
+                        "used_rag": False,
+                        "used_tool": False,
+                        "tokens_used": 0,
+                        "started_at": datetime.now(timezone.utc).isoformat(),
+                    },
+                    thread_id=thread_id,
+                ),
+                timeout=settings.graph_timeout_seconds,
+            )
         await _finish_run(run_id, result_state, interrupted)
+    except TimeoutError:
+        logger.exception("run timed out %s", run_id)
+        async with SessionLocal() as db:
+            run_result = await db.execute(select(AgentRun).where(AgentRun.id == run_uuid))
+            run = run_result.scalar_one_or_none()
+            if run:
+                run.status = "failed"
+                run.error = "run.time"
+                run.updated_at = datetime.now(timezone.utc)
+                await db.commit()
+        await emit_event(run_id, "limit.exceeded", {"reason": "run.time"})
+        await emit_event(run_id, "run.failed", {"error": "run.time", "reason": "run.time"})
+        return
     except Exception as exc:
         logger.exception("run failed %s", run_id)
         async with SessionLocal() as db:

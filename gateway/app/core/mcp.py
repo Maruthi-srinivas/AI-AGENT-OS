@@ -5,15 +5,16 @@ from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm.attributes import flag_modified
 
 from app.core.config import settings
 from app.core.db import SessionLocal
 from app.core.llm import use_mock_llm
 from app.core.redis import redis
+from app.core.limits import save_agent_config
 from app.models import AgentDefinition, ToolLog
 
 MOCK_MCP_KEY = "agentos:mock_mcp"
+MOCK_MCP_ERROR_KEY = "agentos:mock_mcp_error"
 DEFAULT_TOOLS = ["fs.list", "github.get_file"]
 MUTATING_TOOLS = {"fs.write", "github.create_file", "github.update_file", "github.delete_file"}
 
@@ -44,23 +45,8 @@ async def get_allowlist(user_id: UUID) -> list[str]:
 
 
 async def set_allowlist(db: AsyncSession, user_id: UUID, tenant_id: UUID, tools: list[str]) -> list[str]:
-    result = await db.execute(
-        select(AgentDefinition)
-        .where(AgentDefinition.user_id == user_id)
-        .order_by(AgentDefinition.created_at.asc())
-    )
-    agent = result.scalars().first()
-    config = {"tools": tools}
-    if agent is None:
-        agent = AgentDefinition(user_id=user_id, tenant_id=tenant_id, name="default", config=config)
-        db.add(agent)
-    else:
-        merged = dict(agent.config or {})
-        merged["tools"] = tools
-        agent.config = merged
-        flag_modified(agent, "config")
-    await db.commit()
-    return tools
+    cfg = await save_agent_config(db, user_id, tenant_id, tools=tools)
+    return cfg["tools"]
 
 
 async def log_tool(
@@ -106,6 +92,9 @@ class FakeMCP:
 
 
 async def call_mcp(tool: str, args: dict) -> str:
+    err = await redis.get(MOCK_MCP_ERROR_KEY)
+    if err in {"1", "true", "yes"}:
+        raise RuntimeError("mock mcp error")
     if await use_mock_mcp():
         return fake_mcp(tool, args)
     import httpx

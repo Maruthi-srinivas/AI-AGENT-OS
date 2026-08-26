@@ -15,6 +15,18 @@ class JsonFormatter(logging.Formatter):
         request_id = getattr(record, "request_id", None)
         if request_id:
             payload["request_id"] = request_id
+        extra_trace = getattr(record, "trace_id", None)
+        if extra_trace:
+            payload["trace_id"] = extra_trace
+        else:
+            try:
+                from app.core.telemetry import current_trace_id
+
+                trace_id = current_trace_id()
+                if trace_id:
+                    payload["trace_id"] = trace_id
+            except Exception:
+                pass
         for key in ("method", "path", "status", "duration_ms"):
             value = getattr(record, key, None)
             if value is not None:

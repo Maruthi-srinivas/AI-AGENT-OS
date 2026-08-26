@@ -1,9 +1,11 @@
 from app.core.checkpointer import close_checkpointer
 from app.core.queue import redis_settings
+from app.core.telemetry import setup_tracer
 from app.workers.jobs import ingest_document, resume_agent_job, run_agent_job
 
 
 async def startup(ctx: dict) -> None:
+    setup_tracer("worker")
     ctx["started"] = True
 
 

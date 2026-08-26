@@ -11,11 +11,14 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.core.llm import MOCK_FLAG_KEY, MOCK_PROMPTS_KEY
-from app.core.mcp import MOCK_MCP_KEY
+from app.core.mcp import MOCK_MCP_ERROR_KEY, MOCK_MCP_KEY
+from app.core.usage import budget_key
 from app.graph.builder import invoke_graph
+from app.graph.critic import MOCK_CRITIC_KEY
 from tests.fixtures.pdfutil import CERULEAN_FACT, make_text_pdf
 
 GATEWAY_URL = os.environ.get("GATEWAY_URL", "http://gateway:8000")
+GRAFANA_URL = os.environ.get("GRAFANA_URL", "http://grafana:3000")
 DATABASE_URL = os.environ["DATABASE_URL"]
 REDIS_URL = os.environ["REDIS_URL"]
 
@@ -46,6 +49,8 @@ def cache() -> redis.Redis:
     r.set(MOCK_FLAG_KEY, "1")
     r.set(MOCK_MCP_KEY, "1")
     r.delete(MOCK_PROMPTS_KEY)
+    r.delete(MOCK_CRITIC_KEY)
+    r.delete(MOCK_MCP_ERROR_KEY)
     yield r
 
 
@@ -274,6 +279,7 @@ def test_memory_preference_and_redis_flush(client: httpx.Client, cache: redis.Re
     cache.flushdb()
     cache.set(MOCK_FLAG_KEY, "1")
     cache.set(MOCK_MCP_KEY, "1")
+    cache.delete(MOCK_CRITIC_KEY)
 
     after_flush = client.get("/api/v1/memory", headers=headers)
     assert after_flush.status_code == 200
@@ -454,3 +460,116 @@ async def test_mutating_tool_deny_never_executes(client: httpx.Client, cache: re
     assert any(phase == "after" and outcome == "denied" for phase, outcome, _result in rows)
     assert not any(phase == "after" and outcome == "ok" for phase, outcome, _result in rows)
     assert not any((result or "").startswith("wrote ") for _phase, _outcome, result in rows)
+
+
+def test_rag_and_tool_in_one_run(client: httpx.Client, cache: redis.Redis) -> None:
+    token = _register(client)
+    headers = _auth_headers(token)
+    upload = client.post(
+        "/api/v1/documents/upload",
+        headers=headers,
+        files={"file": ("cerulean.pdf", _cerulean_pdf(), "application/pdf")},
+    )
+    assert upload.status_code == 200, upload.text
+    _wait_doc_ready(client, token, upload.json()["id"])
+    chat = client.post(
+        "/api/v1/chat",
+        json={"content": "What is the cerulean widget serial and list the files in the sandbox"},
+        headers=headers,
+    )
+    events = _collect_sse(client, token, chat.json()["run_id"])
+    names = [name for name, _payload in events]
+    assert "rag.retrieved" in names
+    assert "tool.result" in names
+    assert "node.critic" in names
+    assert "run.completed" in names
+    blob = json.dumps(events)
+    assert "CW-9481" in blob
+    assert "notes.txt" in blob
+
+
+def test_critic_revision_cap(client: httpx.Client, cache: redis.Redis) -> None:
+    cache.set(MOCK_CRITIC_KEY, "reject")
+    token = _register(client)
+    chat = client.post(
+        "/api/v1/chat",
+        json={"content": "Hello there"},
+        headers=_auth_headers(token),
+    )
+    events = _collect_sse(client, token, chat.json()["run_id"], stop={"run.completed", "run.failed"})
+    names = [name for name, _payload in events]
+    assert "limit.exceeded" in names or "run.failed" in names
+    generates = names.count("node.generate")
+    assert generates == 3
+    assert names.count("node.generate") < 4
+    run = _wait_run(client, token, chat.json()["run_id"])
+    assert run["status"] == "failed"
+    assert "critic.revisions" in (run.get("error") or "")
+    cache.delete(MOCK_CRITIC_KEY)
+
+
+def test_disable_critic_node(client: httpx.Client, cache: redis.Redis) -> None:
+    token = _register(client)
+    headers = _auth_headers(token)
+    updated = client.put(
+        "/api/v1/agent",
+        headers=headers,
+        json={"nodes": {"memory": True, "rag": True, "tools": True, "critic": False}},
+    )
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["nodes"]["critic"] is False
+    chat = client.post("/api/v1/chat", json={"content": "Hello there"}, headers=headers)
+    events = _collect_sse(client, token, chat.json()["run_id"])
+    names = [name for name, _payload in events]
+    assert "node.critic" not in names
+    assert "run.completed" in names
+
+
+def test_daily_budget_fail(client: httpx.Client, cache: redis.Redis) -> None:
+    token = _register(client)
+    headers = _auth_headers(token)
+    me = client.get("/api/v1/me", headers=headers)
+    assert me.status_code == 200
+    cache.set(budget_key(me.json()["id"]), "200001")
+    chat = client.post("/api/v1/chat", json={"content": "Hello there"}, headers=headers)
+    events = _collect_sse(client, token, chat.json()["run_id"], stop={"run.completed", "run.failed"})
+    names = [name for name, _payload in events]
+    assert "run.failed" in names or "limit.exceeded" in names
+    assert "node.generate" not in names
+    run = _wait_run(client, token, chat.json()["run_id"])
+    assert run["status"] == "failed"
+    assert "user.budget" in (run.get("error") or "")
+
+
+def test_sse_includes_trace_id(client: httpx.Client, cache: redis.Redis) -> None:
+    token = _register(client)
+    chat = client.post("/api/v1/chat", json={"content": "Hello there"}, headers=_auth_headers(token))
+    events = _collect_sse(client, token, chat.json()["run_id"])
+    traced = [payload for _name, payload in events if payload.get("trace_id")]
+    assert traced, f"no trace_id in events: {events[:5]}"
+
+
+def test_failed_mcp_metric_and_trace(client: httpx.Client, cache: redis.Redis) -> None:
+    cache.set(MOCK_MCP_ERROR_KEY, "1")
+    token = _register(client)
+    chat = client.post(
+        "/api/v1/chat",
+        json={"content": "List the files in the sandbox"},
+        headers=_auth_headers(token),
+    )
+    events = _collect_sse(client, token, chat.json()["run_id"])
+    tool_events = [payload for name, payload in events if name == "tool.result"]
+    assert tool_events
+    assert "error" in tool_events[0] or "mock mcp error" in json.dumps(tool_events[0]).lower()
+    assert any(payload.get("trace_id") for _name, payload in events)
+    metrics = client.get("/metrics")
+    assert metrics.status_code == 200, metrics.text
+    body = metrics.text
+    assert "agentos_tool_errors_total" in body
+    cache.delete(MOCK_MCP_ERROR_KEY)
+
+
+def test_grafana_health() -> None:
+    with httpx.Client(base_url=GRAFANA_URL, timeout=20.0) as session:
+        res = session.get("/api/health")
+        assert res.status_code == 200, res.text

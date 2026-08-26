@@ -9,6 +9,7 @@ from langchain_openai import ChatOpenAI
 
 from app.core.config import settings
 from app.core.redis import redis
+from app.core.usage import MOCK_TOKENS_PER_CALL, add_tokens
 
 logger = logging.getLogger("gateway.llm")
 
@@ -50,9 +51,20 @@ def _mock_reply(system: str, user: str) -> str:
     return f"MOCK answer.{extra} You said: {user[:240]}"
 
 
+def _usage_tokens(result) -> int:
+    meta = getattr(result, "usage_metadata", None)
+    if isinstance(meta, dict):
+        total = int(meta.get("total_tokens") or 0)
+        if total:
+            return total
+        return int(meta.get("input_tokens") or 0) + int(meta.get("output_tokens") or 0)
+    return 0
+
+
 async def complete(*, system: str, user: str) -> str:
     if await use_mock_llm():
         await record_prompt(system, user)
+        await add_tokens(MOCK_TOKENS_PER_CALL)
         return _mock_reply(system, user)
     model = ChatOpenAI(
         model=settings.openrouter_model,
@@ -65,6 +77,7 @@ async def complete(*, system: str, user: str) -> str:
         },
     )
     result = await model.ainvoke([SystemMessage(content=system), HumanMessage(content=user)])
+    await add_tokens(_usage_tokens(result) or MOCK_TOKENS_PER_CALL)
     content = result.content
     if isinstance(content, list):
         return "".join(str(part) for part in content)
@@ -74,6 +87,7 @@ async def complete(*, system: str, user: str) -> str:
 async def stream_complete(*, system: str, user: str) -> AsyncIterator[str]:
     if await use_mock_llm():
         await record_prompt(system, user)
+        await add_tokens(MOCK_TOKENS_PER_CALL)
         text = _mock_reply(system, user)
         for i in range(0, len(text), 12):
             yield text[i : i + 12]
@@ -89,7 +103,9 @@ async def stream_complete(*, system: str, user: str) -> AsyncIterator[str]:
             "X-Title": "AI Agent OS",
         },
     )
+    used = 0
     async for chunk in model.astream([SystemMessage(content=system), HumanMessage(content=user)]):
+        used = max(used, _usage_tokens(chunk))
         piece = chunk.content
         if not piece:
             continue
@@ -97,3 +113,4 @@ async def stream_complete(*, system: str, user: str) -> AsyncIterator[str]:
             yield "".join(str(part) for part in piece)
         else:
             yield str(piece)
+    await add_tokens(used or MOCK_TOKENS_PER_CALL)

@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends
 
-from app.api.v1 import auth, chat, documents, memory, runs, tools
+from app.api.v1 import agent, auth, chat, documents, memory, runs, tools
 from app.schemas import ChatResponse, DocumentItem, MeResponse, MemoryItem, RunResponse, TokenResponse
 
 router = APIRouter()
@@ -36,3 +36,5 @@ router.add_api_route("/documents/upload", documents.upload_document, methods=["P
 router.add_api_route("/documents", documents.list_documents, methods=["GET"], response_model=list[DocumentItem])
 router.add_api_route("/tools", tools.list_tools, methods=["GET"])
 router.add_api_route("/tools", tools.update_tools, methods=["PUT"])
+router.add_api_route("/agent", agent.get_agent, methods=["GET"])
+router.add_api_route("/agent", agent.update_agent, methods=["PUT"])
