@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-from fastapi import Depends, HTTPException, Request, status
+from fastapi import Depends, HTTPException, Request, Response, status
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -19,7 +19,26 @@ from app.core.security import (
     verify_password,
 )
 from app.models import AgentDefinition, AuditEvent, Session, Tenant, User
-from app.schemas import LoginRequest, MeResponse, RefreshRequest, RegisterRequest, TokenResponse
+from app.schemas import LoginRequest, MeResponse, RegisterRequest, TokenResponse
+
+REFRESH_COOKIE = "refresh_token"
+REFRESH_COOKIE_PATH = "/api/v1/auth"
+
+
+def _set_refresh_cookie(response: Response, token: str) -> None:
+    response.set_cookie(
+        key=REFRESH_COOKIE,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        path=REFRESH_COOKIE_PATH,
+        max_age=settings.refresh_token_ttl_seconds,
+        secure=False,
+    )
+
+
+def _clear_refresh_cookie(response: Response) -> None:
+    response.delete_cookie(key=REFRESH_COOKIE, path=REFRESH_COOKIE_PATH)
 
 
 async def rate_limit_auth(request: Request) -> None:
@@ -41,7 +60,7 @@ async def rate_limit_auth(request: Request) -> None:
         return
 
 
-async def _issue_tokens(db: AsyncSession, user: User) -> TokenResponse:
+async def _issue_tokens(db: AsyncSession, user: User) -> tuple[str, str]:
     refresh = new_refresh_token()
     session = Session(
         user_id=user.id,
@@ -50,13 +69,14 @@ async def _issue_tokens(db: AsyncSession, user: User) -> TokenResponse:
     )
     db.add(session)
     await db.commit()
-    return TokenResponse(
-        access_token=create_access_token(user_id=user.id, tenant_id=user.tenant_id),
-        refresh_token=refresh,
-    )
+    return create_access_token(user_id=user.id, tenant_id=user.tenant_id), refresh
 
 
-async def register(body: RegisterRequest, db: AsyncSession = Depends(get_db)) -> TokenResponse:
+async def register(
+    body: RegisterRequest,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+) -> TokenResponse:
     email = body.email.lower()
     tenant = Tenant(name=body.tenant_name or f"{email}'s workspace")
     user = User(tenant=tenant, email=email, password_hash=hash_password(body.password))
@@ -86,10 +106,16 @@ async def register(body: RegisterRequest, db: AsyncSession = Depends(get_db)) ->
             data={"email": email},
         )
     )
-    return await _issue_tokens(db, user)
+    access, refresh = await _issue_tokens(db, user)
+    _set_refresh_cookie(response, refresh)
+    return TokenResponse(access_token=access, refresh_token=refresh)
 
 
-async def login(body: LoginRequest, db: AsyncSession = Depends(get_db)) -> TokenResponse:
+async def login(
+    body: LoginRequest,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+) -> TokenResponse:
     email = body.email.lower()
     result = await db.execute(select(User).where(User.email == email))
     user = result.scalar_one_or_none()
@@ -103,11 +129,41 @@ async def login(body: LoginRequest, db: AsyncSession = Depends(get_db)) -> Token
             data={"email": email},
         )
     )
-    return await _issue_tokens(db, user)
+    access, refresh = await _issue_tokens(db, user)
+    _set_refresh_cookie(response, refresh)
+    return TokenResponse(access_token=access, refresh_token=refresh)
 
 
-async def refresh(body: RefreshRequest, db: AsyncSession = Depends(get_db)) -> TokenResponse:
-    token_hash = hash_refresh_token(body.refresh_token)
+async def _read_refresh_token(request: Request) -> tuple[str | None, bool]:
+    cookie_token = request.cookies.get(REFRESH_COOKIE)
+    if cookie_token:
+        return cookie_token, True
+    length = request.headers.get("content-length")
+    if length in (None, "0"):
+        return None, False
+    content_type = request.headers.get("content-type", "")
+    if "application/json" not in content_type.lower():
+        return None, False
+    try:
+        payload = await request.json()
+    except Exception:
+        return None, False
+    if isinstance(payload, dict):
+        token = payload.get("refresh_token")
+        if isinstance(token, str) and token:
+            return token, False
+    return None, False
+
+
+async def refresh(
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+) -> TokenResponse:
+    token, from_cookie = await _read_refresh_token(request)
+    if not token:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid refresh token")
+    token_hash = hash_refresh_token(token)
     result = await db.execute(
         select(Session)
         .options(selectinload(Session.user))
@@ -115,15 +171,32 @@ async def refresh(body: RefreshRequest, db: AsyncSession = Depends(get_db)) -> T
     )
     session = result.scalar_one_or_none()
     now = datetime.now(timezone.utc)
-    if (
-        session is None
-        or session.revoked_at is not None
-        or session.expires_at <= now
-    ):
+    if session is None or session.revoked_at is not None or session.expires_at <= now:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid refresh token")
     session.revoked_at = now
     await db.flush()
-    return await _issue_tokens(db, session.user)
+    access, refresh_token = await _issue_tokens(db, session.user)
+    _set_refresh_cookie(response, refresh_token)
+    if from_cookie:
+        return TokenResponse(access_token=access, refresh_token=None)
+    return TokenResponse(access_token=access, refresh_token=refresh_token)
+
+
+async def logout(
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    token, _from_cookie = await _read_refresh_token(request)
+    if token:
+        token_hash = hash_refresh_token(token)
+        result = await db.execute(select(Session).where(Session.refresh_token_hash == token_hash))
+        session = result.scalar_one_or_none()
+        if session is not None and session.revoked_at is None:
+            session.revoked_at = datetime.now(timezone.utc)
+            await db.commit()
+    _clear_refresh_cookie(response)
+    return {"ok": True}
 
 
 async def me(user: User = Depends(get_current_user)) -> MeResponse:

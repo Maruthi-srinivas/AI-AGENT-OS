@@ -1,0 +1,29 @@
+:8080 {
+	handle /health {
+		reverse_proxy gateway:8000
+	}
+
+	handle /ready {
+		reverse_proxy gateway:8000
+	}
+
+	handle /grafana* {
+		reverse_proxy grafana:3000
+	}
+
+	handle /api* {
+		reverse_proxy gateway:8000 {
+			flush_interval -1
+		}
+	}
+
+	handle {
+		header {
+			X-Content-Type-Options nosniff
+			X-Frame-Options DENY
+			Referrer-Policy strict-origin-when-cross-origin
+			Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:"
+		}
+		reverse_proxy frontend:80
+	}
+}

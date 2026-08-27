@@ -25,10 +25,30 @@ services:
       - "8080:8080"
     volumes:
       - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
-      - ./frontend/public:/srv:ro
     depends_on:
       gateway:
         condition: service_healthy
+      frontend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      target: prod
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:80/ >/dev/null || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
     restart: unless-stopped
 
   gateway:
@@ -248,6 +268,82 @@ services:
         condition: service_completed_successfully
       grafana:
         condition: service_started
+
+  e2e-prep:
+    profiles: ["e2e", "load"]
+    image: redis:7-alpine
+    command:
+      [
+        "sh",
+        "-c",
+        "redis-cli -h redis SET agentos:mock_llm 1 && redis-cli -h redis SET agentos:mock_mcp 1",
+      ]
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  e2e:
+    profiles: ["e2e"]
+    image: mcr.microsoft.com/playwright:v1.49.1-jammy
+    working_dir: /e2e
+    volumes:
+      - ./frontend:/e2e
+    command: ["bash", "-lc", "npm install && npx playwright test"]
+    environment:
+      BASE_URL: http://caddy:8080
+      CI: "true"
+      PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
+    depends_on:
+      caddy:
+        condition: service_healthy
+      frontend:
+        condition: service_healthy
+      gateway:
+        condition: service_healthy
+      worker:
+        condition: service_started
+      migrate:
+        condition: service_completed_successfully
+      minio:
+        condition: service_healthy
+      e2e-prep:
+        condition: service_completed_successfully
+
+  k6:
+    profiles: ["load"]
+    image: grafana/k6:0.54.0
+    volumes:
+      - ./loadtest:/scripts:ro
+    command: ["run", "/scripts/chat.js"]
+    environment:
+      BASE_URL: http://caddy:8080
+    depends_on:
+      caddy:
+        condition: service_healthy
+      worker:
+        condition: service_started
+      e2e-prep:
+        condition: service_completed_successfully
+
+  backup:
+    profiles: ["backup"]
+    build:
+      context: ./backup
+      dockerfile: Dockerfile
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+      MINIO_BUCKET: ${MINIO_BUCKET:-documents}
+    volumes:
+      - ./backups:/backups
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
 
 volumes:
   postgres_data:

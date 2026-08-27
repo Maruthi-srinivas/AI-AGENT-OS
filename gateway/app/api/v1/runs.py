@@ -1,10 +1,11 @@
 import json
 import time
+from datetime import datetime
 from uuid import UUID
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
-from sqlalchemy import select
+from sqlalchemy import select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user
@@ -12,7 +13,51 @@ from app.core.db import SessionLocal, get_db
 from app.core.events import run_stream_key
 from app.core.redis import redis
 from app.models import AgentRun, User
-from app.schemas import RunResponse
+from app.schemas import RunListResponse, RunResponse
+
+
+def _run_response(run: AgentRun) -> RunResponse:
+    created = run.created_at.isoformat() if run.created_at else None
+    return RunResponse(
+        id=str(run.id),
+        status=run.status,
+        conversation_id=str(run.conversation_id) if run.conversation_id else None,
+        input=run.input,
+        error=run.error,
+        created_at=created,
+    )
+
+
+def _encode_cursor(created_at: datetime, run_id: UUID) -> str:
+    return f"{created_at.isoformat()}|{run_id}"
+
+
+def _decode_cursor(raw: str) -> tuple[datetime, UUID]:
+    stamp, _, ident = raw.partition("|")
+    try:
+        return datetime.fromisoformat(stamp), UUID(ident)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Invalid cursor") from exc
+
+
+async def list_runs(
+    limit: int = Query(default=50, ge=1, le=100),
+    before: str | None = None,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> RunListResponse:
+    query = select(AgentRun).where(AgentRun.user_id == user.id)
+    if before:
+        created_at, run_id = _decode_cursor(before)
+        query = query.where(tuple_(AgentRun.created_at, AgentRun.id) < (created_at, run_id))
+    query = query.order_by(AgentRun.created_at.desc(), AgentRun.id.desc()).limit(limit + 1)
+    rows = (await db.execute(query)).scalars().all()
+    next_cursor = None
+    if len(rows) > limit:
+        last = rows[limit - 1]
+        next_cursor = _encode_cursor(last.created_at, last.id)
+        rows = rows[:limit]
+    return RunListResponse(items=[_run_response(run) for run in rows], next_cursor=next_cursor)
 
 
 async def get_run(
@@ -24,13 +69,7 @@ async def get_run(
     run = result.scalar_one_or_none()
     if run is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Run not found")
-    return RunResponse(
-        id=str(run.id),
-        status=run.status,
-        conversation_id=str(run.conversation_id) if run.conversation_id else None,
-        input=run.input,
-        error=run.error,
-    )
+    return _run_response(run)
 
 
 async def run_events(

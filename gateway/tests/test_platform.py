@@ -201,6 +201,59 @@ def test_register_login_me(client: httpx.Client) -> None:
     assert me2.status_code == 200
 
 
+def test_cookie_refresh_and_logout(client: httpx.Client) -> None:
+    email = f"cookie-{uuid4().hex[:10]}@example.com"
+    register = client.post(
+        "/api/v1/auth/register",
+        json={"email": email, "password": "correct-horse", "tenant_name": "Acme"},
+    )
+    assert register.status_code == 200, register.text
+    assert register.cookies.get("refresh_token")
+    original = register.json()["refresh_token"]
+    assert original
+    rotated = client.post("/api/v1/auth/refresh")
+    assert rotated.status_code == 200, rotated.text
+    assert rotated.json()["access_token"]
+    assert rotated.json().get("refresh_token") in (None, "")
+    me = client.get("/api/v1/me", headers=_auth_headers(rotated.json()["access_token"]))
+    assert me.status_code == 200
+    with httpx.Client(base_url=GATEWAY_URL, timeout=90.0) as bare:
+        reused = bare.post("/api/v1/auth/refresh", json={"refresh_token": original})
+        assert reused.status_code == 401
+    logout = client.post("/api/v1/auth/logout")
+    assert logout.status_code == 200
+    after_logout = client.post("/api/v1/auth/refresh")
+    assert after_logout.status_code == 401
+
+
+def test_list_runs_is_user_scoped(client: httpx.Client, cache: redis.Redis) -> None:
+    token_a = _register(client)
+    first = client.post("/api/v1/chat", json={"content": "First run"}, headers=_auth_headers(token_a))
+    assert first.status_code == 200, first.text
+    _wait_run(client, token_a, first.json()["run_id"])
+    second = client.post("/api/v1/chat", json={"content": "Second run"}, headers=_auth_headers(token_a))
+    assert second.status_code == 200, second.text
+    _wait_run(client, token_a, second.json()["run_id"])
+    listed = client.get("/api/v1/runs", headers=_auth_headers(token_a))
+    assert listed.status_code == 200, listed.text
+    items = listed.json()["items"]
+    ids = [item["id"] for item in items]
+    assert second.json()["run_id"] in ids
+    assert first.json()["run_id"] in ids
+    assert ids.index(second.json()["run_id"]) < ids.index(first.json()["run_id"])
+    page = client.get("/api/v1/runs?limit=1", headers=_auth_headers(token_a))
+    assert page.status_code == 200
+    assert len(page.json()["items"]) == 1
+    assert page.json()["items"][0]["id"] == second.json()["run_id"]
+    assert page.json()["next_cursor"]
+    token_b = _register(client)
+    other = client.get("/api/v1/runs", headers=_auth_headers(token_b))
+    assert other.status_code == 200
+    other_ids = {item["id"] for item in other.json()["items"]}
+    assert first.json()["run_id"] not in other_ids
+    assert second.json()["run_id"] not in other_ids
+
+
 def test_bad_token_unauthorized(client: httpx.Client) -> None:
     assert client.get("/api/v1/me", headers=_auth_headers("not-a-token")).status_code == 401
     assert client.post("/api/v1/chat", json={"content": "hi"}, headers=_auth_headers("not-a-token")).status_code == 401
@@ -455,11 +508,21 @@ async def test_mutating_tool_deny_never_executes(client: httpx.Client, cache: re
                 {"id": run_id},
             )
         ).all()
+        actions = (
+            await conn.execute(
+                text(
+                    "SELECT action FROM audit_events WHERE user_id = "
+                    "(SELECT user_id FROM agent_runs WHERE id = :id)"
+                ),
+                {"id": run_id},
+            )
+        ).scalars().all()
     await engine.dispose()
     assert any(phase == "before" for phase, _outcome, _result in rows)
     assert any(phase == "after" and outcome == "denied" for phase, outcome, _result in rows)
     assert not any(phase == "after" and outcome == "ok" for phase, outcome, _result in rows)
     assert not any((result or "").startswith("wrote ") for _phase, _outcome, result in rows)
+    assert "tools.deny" in actions
 
 
 def test_rag_and_tool_in_one_run(client: httpx.Client, cache: redis.Redis) -> None:
@@ -573,3 +636,74 @@ def test_grafana_health() -> None:
     with httpx.Client(base_url=GRAFANA_URL, timeout=20.0) as session:
         res = session.get("/api/health")
         assert res.status_code == 200, res.text
+
+
+def test_secrets_guard_denylist() -> None:
+    from app.core.secrets_guard import postgres_password_from_url, weak_secret_names
+
+    assert postgres_password_from_url(
+        "postgresql+asyncpg://agent:agent-dev-change-me@postgres:5432/agentos"
+    ) == "agent-dev-change-me"
+    weak = weak_secret_names(
+        {
+            "JWT_SECRET": "dev-only-change-me-use-a-long-random-string",
+            "POSTGRES_PASSWORD": "agent-dev-change-me",
+            "MINIO_ROOT_PASSWORD": "minio-dev-change-me",
+            "OPENROUTER_API_KEY": "replace-me",
+            "GRAFANA_ADMIN_PASSWORD": "admin",
+        }
+    )
+    assert "JWT_SECRET" in weak
+    assert "POSTGRES_PASSWORD" in weak
+    assert "MINIO_ROOT_PASSWORD" in weak
+    assert "OPENROUTER_API_KEY" in weak
+    assert "GRAFANA_ADMIN_PASSWORD" in weak
+    assert not weak_secret_names(
+        {
+            "JWT_SECRET": "unique-jwt-secret-value-not-example",
+            "POSTGRES_PASSWORD": "unique-db-pass",
+            "MINIO_ROOT_PASSWORD": "unique-minio-pass",
+            "OPENROUTER_API_KEY": "sk-or-unique",
+            "GRAFANA_ADMIN_PASSWORD": "unique-grafana-pass",
+        }
+    )
+    assert "GRAFANA_ADMIN_PASSWORD" in weak_secret_names({"GRAFANA_ADMIN_PASSWORD": ""})
+
+
+@pytest.mark.asyncio
+async def test_audit_coverage(client: httpx.Client, cache: redis.Redis) -> None:
+    token = _register(client)
+    headers = _auth_headers(token)
+    me = client.get("/api/v1/me", headers=headers)
+    assert me.status_code == 200
+    user_id = me.json()["id"]
+    updated = client.put(
+        "/api/v1/agent",
+        headers=headers,
+        json={"tools": ["fs.list", "github.get_file"]},
+    )
+    assert updated.status_code == 200, updated.text
+    listed = client.get("/api/v1/documents", headers=headers)
+    assert listed.status_code == 200, listed.text
+    upload = client.post(
+        "/api/v1/documents/upload",
+        headers=headers,
+        files={"file": ("cerulean.pdf", _cerulean_pdf(), "application/pdf")},
+    )
+    assert upload.status_code == 200, upload.text
+    engine = create_async_engine(DATABASE_URL)
+    async with engine.connect() as conn:
+        actions = set(
+            (
+                await conn.execute(
+                    text("SELECT action FROM audit_events WHERE user_id = :id"),
+                    {"id": user_id},
+                )
+            ).scalars().all()
+        )
+    await engine.dispose()
+    assert "auth.register" in actions
+    assert "agent.update" in actions
+    assert "documents.list" in actions
+    assert "documents.upload" in actions
+

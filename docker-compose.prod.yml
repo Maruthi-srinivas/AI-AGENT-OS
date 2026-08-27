@@ -1,0 +1,106 @@
+# Production overlay. Does not include docker-compose.override.yml bind-mounts.
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up --build
+#
+# Refuses example secrets from .env.example. Set unique JWT_SECRET,
+# POSTGRES_PASSWORD, MINIO_ROOT_PASSWORD, OPENROUTER_API_KEY, and
+# GRAFANA_ADMIN_PASSWORD before starting.
+
+x-limits-small: &limits-small
+  cpus: "0.50"
+  memory: 256M
+
+services:
+  gateway:
+    environment:
+      REQUIRE_STRONG_SECRETS: "true"
+      GRAFANA_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-}
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+
+  worker:
+    environment:
+      REQUIRE_STRONG_SECRETS: "true"
+      GRAFANA_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-}
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 768M
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      target: prod
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 128M
+
+  postgres:
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1G
+
+  redis:
+    deploy:
+      resources:
+        limits: *limits-small
+
+  minio:
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 512M
+
+  caddy:
+    volumes:
+      - ./caddy/Caddyfile.prod:/etc/caddy/Caddyfile:ro
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 128M
+
+  mcp-filesystem:
+    deploy:
+      resources:
+        limits: *limits-small
+
+  mcp-github:
+    deploy:
+      resources:
+        limits: *limits-small
+
+  otel-collector:
+    deploy:
+      resources:
+        limits: *limits-small
+
+  prometheus:
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 512M
+
+  grafana:
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_AUTH_DISABLE_LOGIN_FORM: "false"
+      GF_SERVER_ROOT_URL: http://localhost:8080/grafana
+      GF_SERVER_SERVE_FROM_SUB_PATH: "true"
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD}
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 256M

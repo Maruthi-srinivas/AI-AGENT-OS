@@ -8,7 +8,7 @@ from app.api.deps import get_current_user
 from app.core.db import get_db
 from app.core.mcp import get_allowlist, set_allowlist
 from app.core.queue import get_arq_pool
-from app.models import AgentRun, User
+from app.models import AgentRun, AuditEvent, User
 from app.schemas import ApprovalRequest, ToolsUpdate
 
 
@@ -39,6 +39,14 @@ async def approve_run(
     if run.status != "awaiting_approval":
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Run is not awaiting approval")
     run.status = "running"
+    db.add(
+        AuditEvent(
+            tenant_id=user.tenant_id,
+            user_id=user.id,
+            action="tools.approve" if body.approve else "tools.deny",
+            data={"run_id": str(run.id)},
+        )
+    )
     pool = await get_arq_pool()
     await db.commit()
     await pool.enqueue_job("resume_agent_job", str(run.id), body.approve)

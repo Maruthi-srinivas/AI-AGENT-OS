@@ -40,6 +40,8 @@ class Settings(BaseSettings):
     mcp_github_url: str = "http://mcp-github:8000"
     github_personal_access_token: str = ""
     github_default_repo: str = ""
+    require_strong_secrets: bool = False
+    grafana_admin_password: str = ""
 
     @property
     def checkpoint_dsn(self) -> str:

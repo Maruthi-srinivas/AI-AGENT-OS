@@ -8,7 +8,7 @@ from app.api.deps import get_current_user
 from app.core.db import get_db
 from app.core.minio_client import put_bytes
 from app.core.queue import get_arq_pool
-from app.models import Document, User
+from app.models import AuditEvent, Document, User
 from app.schemas import DocumentItem
 
 
@@ -32,6 +32,14 @@ async def upload_document(
         status="pending",
     )
     db.add(doc)
+    db.add(
+        AuditEvent(
+            tenant_id=user.tenant_id,
+            user_id=user.id,
+            action="documents.upload",
+            data={"filename": filename},
+        )
+    )
     await db.commit()
     await db.refresh(doc)
     pool = await get_arq_pool()
@@ -48,6 +56,15 @@ async def list_documents(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> list[DocumentItem]:
+    db.add(
+        AuditEvent(
+            tenant_id=user.tenant_id,
+            user_id=user.id,
+            action="documents.list",
+            data={},
+        )
+    )
+    await db.commit()
     result = await db.execute(
         select(Document).where(Document.user_id == user.id).order_by(Document.created_at.desc())
     )
